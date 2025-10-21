@@ -1,6 +1,7 @@
 import argparse
 import os
 import sys
+sys.path.append('.')
 import itertools
 import tqdm
 from timeit import default_timer
@@ -18,15 +19,14 @@ from ase.optimize import BFGS, GPMin, FIRE
 from ase.constraints import FixInternals
 
 import torch
-from aimnet import load_AIMNetSMD, load_AIMNetSMD_ens, AIMNetCalculator
+from aimnet2calc.aimnet2ase import AIMNet2Calculator
 from dftd4.ase import DFTD4
 
-if torch.cuda.is_available():
-    model = load_AIMNetSMD_ens().cuda()
-else:
-    model = load_AIMNetSMD_ens()
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# multiple models can be used for ensembling
+model = torch.jit.load("models/aimnet2/wb97m-d3/aimnet2-wb97m-d3.jpt").to(device)
 
-calculator = DFTD4(xc='wB97x', calc=AIMNetCalculator(model))
+calculator = DFTD4(method='b97', calc=AIMNet2Calculator(model))
 
 import numpy as np
 import scipy as sp
@@ -53,10 +53,7 @@ molecules = [SDMolSupplier(f'_rotamers/{residue}.sdf', True, False, False)[rotam
 in zip(RESIDUES, ROTAMERS)]
 
 
-if RESIDUES[0][-1] == "C":
-    residue_params = acid_params
-elif RESIDUES[0][-1] == "N":
-    residue_params = base_params
+residue_params = {**acid_params, **base_params}
 print(RESIDUES)
 molecule_dofs = [residue_params[residue]['dofs'] for residue in RESIDUES]
 dofs = [dof for dofs in molecule_dofs for dof in dofs]
@@ -105,8 +102,8 @@ def build(dihedrals):
     _positions = [molecule.GetConformer().GetPositions() for molecule in molecules]
     _numbers = [np.array(residue_params[residue]['atoms']) for residue in RESIDUES]
 
-    # upper_connect_indices = [residue_params[residue]['upper_connect_indices'] for residue in RESIDUES]
-    # lower_connect_indices = [residue_params[residue]['lower_connect_indices'] for residue in RESIDUES]
+    upper_connect_indices = [residue_params[residue]['upper_connect_indices'] for residue in RESIDUES]
+    lower_connect_indices = [residue_params[residue]['lower_connect_indices'] for residue in RESIDUES]
     
     for i in range(polymer_length-1):
         _positions[i+1] = align(_positions[i], _positions[i+1], mapping=(upper_connect_indices[i],
@@ -167,19 +164,15 @@ def score(dihedrals):
     
     results = {
         'point' : dihedrals,
-        'value' : np.nan_to_num(atoms.get_total_energy())[0] * (1/(kcal/mol)),
+        'value' : np.nan_to_num(atoms.get_potential_energy()) * (1/(kcal/mol)),
         'xyz' : atoms.positions
     }
 
     return results
 
 def scores(dihedrals_array):
-    dihedrals_array = dihedrals_array[0]
-    
-    results = score(dihedrals_array)
-    # #Multiprocessing (Pool)
-    # with Pool(NUMBER_OF_THREADS) as p:
-    #     results = np.array(list(tqdm.tqdm(p.imap(score, dihedrals_array), total=len(dihedrals_array))))
+    with Pool(NUMBER_OF_THREADS) as p:
+        results = list(tqdm.tqdm(p.imap(score, dihedrals_array), total=len(dihedrals_array)))
 
     points = np.array([r['point'] for r in results])
     values = np.array([r['value'] for r in results])
@@ -197,7 +190,7 @@ def scores(dihedrals_array):
         hdf5_file.create_dataset('values', data=values, dtype=np.dtype('float32'))
         hdf5_file.create_dataset('xyzs', data=xyzs, dtype=np.dtype('float32'))
 
-    return np.array([r['value'] for r in results])
+    return values
 
 if os.path.exists(f'_ensembles5/{name}.hdf5'):
     with h5py.File(f'_ensembles5/{name}.hdf5', 'r') as hdf5_file:
